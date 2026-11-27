@@ -41,8 +41,12 @@
             <input type="range" id="slider_call" min="0" max="2" step="0.1" value="0.8" oninput="sendTuningCmd('set_callvol', this.value, 'val_call')">
         </div>
         <hr style="border:0; border-top:1px solid #ddd; margin: 20px 0;">
-        <h4 style="margin-top:0;">8段 EQ 調整 (dB)</h4>
-        <div id="eq-container"></div>
+        <h4 style="margin-top:0;">Listening Mode</h4>
+        <div id="mode-controls" style="display:grid;grid-template-columns:1fr 1fr;gap:6px"></div>
+        <p id="mode-status" style="font-size:12px">目前模式尚未確認</p>
+        <div style="display:flex;gap:8px"><button onclick="selectEQ('user')">User EQ</button><button onclick="selectEQ('speech')">Speech EQ</button></div>
+        <div id="user-panel"><h4>8段 User EQ (dB)</h4><div id="eq-container"></div></div>
+        <div id="speech-panel" hidden><h4>Speech EQ Offset (Mode 3 MIC)</h4><p id="speech-status" style="font-size:12px">等待韌體回傳 SPEECH_EQ；未確認前不可調整。</p><div id="speech-container"></div><button id="speech-reset" disabled onclick="queueSpeechDefault()">恢復 Speech EQ 預設</button><button onclick="sendQuickCmd('show_speech_eq')">讀取 Speech EQ</button></div>
         <hr style="border:0; border-top:1px solid #ddd; margin: 20px 0;">
         <button id="saveBtn" onclick="saveToFlash()" style="background-color: #f39c12;">💾 永久儲存當前參數至耳機</button>
         <button id="defaultBtn" onclick="loadDefault()" style="background-color: #e74c3c;">🔄 恢復原廠預設值</button>
@@ -300,6 +304,46 @@
         });
     }
 
+    let saving = false;
+    let speechSupported = false;
+    function selectEQ(tab) {
+        document.getElementById('user-panel').hidden = tab !== 'user';
+        document.getElementById('speech-panel').hidden = tab !== 'speech';
+    }
+    function setSpeechSupported(ok) {
+        speechSupported = ok;
+        document.querySelectorAll('#speech-container input').forEach(el => el.disabled = !ok);
+        document.getElementById('speech-reset').disabled = !ok;
+        document.getElementById('speech-status').textContent = ok ? '已讀取裝置 Speech EQ；僅 Mode 3 MIC 生效' : '等待相容韌體回傳 SPEECH_EQ';
+    }
+    const speechDefaults = [-4,-2,1,3,3,2,0,-3];
+    eqFreqs.forEach((freq,i) => {
+        const group = document.createElement('div');
+        group.className = 'control-group';
+        group.innerHTML = `<div class="control-header"><span>${freq}</span><span id="val_speech${i}">-- dB</span></div><input id="slider_speech${i}" type="range" min="-12" max="12" step="0.5" value="0" disabled>`;
+        document.getElementById('speech-container').appendChild(group);
+        group.querySelector('input').oninput = function() {
+            document.getElementById('val_speech'+i).textContent = Number(this.value).toFixed(1)+' dB';
+            pendingCommands['speech_eq '+i] = 'speech_eq '+i+' '+this.value;
+        };
+    });
+    function queueSpeechDefault() {
+        if (!speechSupported) return;
+        speechDefaults.forEach((v,i) => {
+            const el = document.getElementById('slider_speech'+i);
+            el.value = v; el.oninput();
+        });
+    }
+    ['原音通透','個人化 EQ','安靜模式','語音增強'].forEach((name,i) => {
+        const btn = document.createElement('button');
+        btn.textContent = i+' · '+name;
+        btn.onclick = () => {
+            pendingCommands.mode = 'mode='+i;
+            document.getElementById('mode-status').textContent = '已要求 Mode '+i+'（尚未確認）';
+        };
+        document.getElementById('mode-controls').appendChild(btn);
+    });
+
     // 2. 定時器：發送緩衝區滑桿指令
     setInterval(async function() {
         if (isSending || Object.keys(pendingCommands).length === 0 || !txCharacteristic) return;
@@ -316,9 +360,9 @@
         } catch (e) {
             console.error("❌ 發送失敗:", e);
             if (e.name !== 'NetworkError' && !e.message.includes('GATT Error Unknown')) {
-                pendingCommands[key] = cmd; 
+                if (!(key in pendingCommands)) pendingCommands[key] = cmd; 
             } else {
-                pendingCommands = {};
+                if (!(key in pendingCommands)) pendingCommands[key] = cmd;
             }
         } finally {
             isSending = false;
@@ -438,6 +482,21 @@
     }
 
     function processSingleLine(value) {
+        if (value.startsWith('SPEECH_EQ,')) {
+            const vals = value.split(',').slice(1).map(Number);
+            if (vals.length === 8 && vals.every(v => Number.isFinite(v) && v >= -12 && v <= 12)) {
+                vals.forEach((v,i) => {
+                    if (('speech_eq '+i) in pendingCommands) return;
+                    document.getElementById('slider_speech'+i).value = v;
+                    document.getElementById('val_speech'+i).textContent = v.toFixed(1)+' dB';
+                });
+                setSpeechSupported(true);
+            }
+            return;
+        }
+        if (value === 'SAVE_OK') { printToConsole('ESP32 確認儲存完成'); return; }
+        if (/^MODE,[0-3]$/.test(value)) { document.getElementById('mode-status').textContent = '目前 Mode '+value.slice(-1); return; }
+
         // (1) 攔截 ble_send_to_web 傳來的 DIAG,1,1,0,1,0,22,4030,44100 並填入 8 個方框！
         let diagIdx = value.indexOf("DIAG,");
         if (diagIdx !== -1) {
@@ -657,6 +716,8 @@
             txCharacteristic.addEventListener('characteristicvaluechanged', handleNotifications);
 
             await syncFromESP32();
+            setSpeechSupported(false);
+            pendingCommands.speech_query = "show_speech_eq";
 
             document.getElementById('ble-status').className = 'status-bar status-online';
             document.getElementById('ble-status').innerText = '🟢 藍牙已連線 (' + (bleDevice.name || 'ESP32') + ')';
@@ -730,6 +791,8 @@
     }
 
     function onDisconnected(event) {
+        setSpeechSupported(false);
+        document.getElementById("mode-status").textContent = "目前模式尚未確認";
         txCharacteristic = null;
         isSending = false;
         pendingCommands = {};
@@ -762,52 +825,16 @@
         if (!txCharacteristic) { alert("請先連線藍牙！"); return; }
         if (confirm("⚠️ 確定要恢復原廠預設參數嗎？這會重置所有音量與 EQ 設定。")) {
             try {
+                if (isSending || Object.keys(pendingCommands).length || saving) { alert("請等待調音指令送完再重置"); return; }
                 await txCharacteristic.writeValue(new TextEncoder().encode("load_default"));
                 await new Promise(function(r) { setTimeout(r, 600); });
                 await syncFromESP32();
-                alert("✅ 已成功恢復原廠預設值！");
+                setSpeechSupported(false);
+                pendingCommands.speech_query = "show_speech_eq";
+                alert("已送出恢復預設指令，請確認裝置回讀值。");
             } catch (e) {
                 alert("恢復失敗，請重連");
             }
-        }
-    }
-
-    function sendTuningCmd(cmdName, value, displayId) {
-        document.getElementById(displayId).innerText = parseFloat(value).toFixed(2);
-        pendingCommands[cmdName] = cmdName + " " + value;
-    }
-
-    async function saveToFlash() {
-        if (!txCharacteristic) return;
-        pendingCommands = {}; 
-        try {
-            await txCharacteristic.writeValue(new TextEncoder().encode("save_all"));
-            alert("💾 參數已成功永久寫入耳機！");
-        } catch (e) { 
-            alert("儲存失敗，請重連"); 
-        }
-    }
-
-    async function sendNameCmd(type) {
-        if (!txCharacteristic) { alert("❌ 錯誤：藍牙未連線"); return; }
-        let cmd = "";
-        if (type === 'bt') {
-            let newName = document.getElementById("btNameInput").value.trim();
-            if (newName === "") { alert("請輸入傳統藍牙名稱！"); return; }
-            cmd = "set_bt_name=" + newName;
-            document.getElementById("btNameInput").value = "";
-        } else if (type === 'ble') {
-            let newName = document.getElementById("bleNameInput").value.trim();
-            if (newName === "") { alert("請輸入 BLE 名稱！"); return; }
-            cmd = "set_ble_name=" + newName;
-            document.getElementById("bleNameInput").value = "";
-        }
-
-        try {
-            await txCharacteristic.writeValue(new TextEncoder().encode(cmd));
-            alert("✅ 指令已發送！\n" + cmd);
-        } catch (e) {
-            alert("發送失敗，請確認藍牙連線狀態");
         }
     }
 
@@ -817,14 +844,24 @@
     }
 
     async function saveToFlash() {
-        if (!txCharacteristic) return;
-        pendingCommands = {}; 
+        if (!txCharacteristic || saving) return;
+        saving = true;
+        const tuning = document.getElementById('tuning');
+        tuning.inert = true;
+        const characteristic = txCharacteristic;
         try {
-            await txCharacteristic.writeValue(new TextEncoder().encode("save_all\n"));
-            alert("💾 參數已成功永久寫入耳機！");
-        } catch (e) { 
-            alert("儲存失敗，請重連"); 
-        }
+            const deadline = Date.now() + 15000;
+            while (isSending || Object.keys(pendingCommands).length) {
+                if (txCharacteristic !== characteristic || !bleDevice.gatt.connected || Date.now() > deadline) throw new Error('待送指令未完成');
+                await new Promise(r => setTimeout(r, 50));
+            }
+            if (txCharacteristic !== characteristic || !bleDevice.gatt.connected) throw new Error('連線中斷');
+            isSending = true;
+            try { await characteristic.writeValue(new TextEncoder().encode('save_all\n')); }
+            finally { isSending = false; }
+            alert('已送出儲存指令；Flash 寫入結果需由 ESP32 確認。');
+        } catch(e) { alert('儲存未確認：'+e.message); }
+        finally { saving = false; tuning.inert = false; }
     }
 
     async function sendNameCmd(type) {
